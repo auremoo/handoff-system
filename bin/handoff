@@ -1,0 +1,398 @@
+#!/usr/bin/env bash
+# Handoff System — Auteur : Aurélien Moote - Moo - 2026 — Licence MIT
+# https://github.com/auremoo/handoff-system
+#
+# Passation de contexte entre assistants IA (Claude Code, Codex, Gemini CLI,
+# ChatGPT / Claude web…) via un fichier CONTEXT.md à la racine du projet.
+#
+#   handoff status                 état du fichier de passation et dérive git
+#   handoff export [fichiers…]     prépare le texte à coller dans un assistant web
+#   handoff import [fichier]       récupère le CONTEXT.md renvoyé par un assistant web
+#   handoff hook <événement>       appelé par les hooks des CLI (usage interne)
+
+set -u
+
+HANDOFF_VERSION="2.0.0"
+
+# ---------------------------------------------------------------- configuration
+
+# Lit un fichier KEY=VALUE sans l'exécuter (seules les clés HANDOFF_* sont prises).
+load_conf() {
+  local f="$1" line key val
+  [ -f "$f" ] || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%$'\r'}"
+    case "$line" in ''|'#'*) continue ;; esac
+    key="${line%%=*}"; val="${line#*=}"
+    key="${key// /}"; val="${val#\"}"; val="${val%\"}"
+    case "$key" in
+      HANDOFF_AUTO|HANDOFF_AUTO_MINUTES|HANDOFF_FILE)
+        # une variable d'environnement déjà définie garde la priorité
+        if [ -z "${!key+x}" ]; then printf -v "$key" '%s' "$val"; fi ;;
+    esac
+  done < "$f"
+}
+
+project_root() {
+  local d="${CLAUDE_PROJECT_DIR:-${GEMINI_PROJECT_DIR:-}}"
+  if [ -n "$d" ] && [ -d "$d" ]; then printf '%s\n' "$d"; return; fi
+  git rev-parse --show-toplevel 2>/dev/null || pwd
+}
+
+ROOT="$(project_root)"
+cd "$ROOT" 2>/dev/null || true
+
+load_conf "$ROOT/.handoff.conf"
+load_conf "${XDG_CONFIG_HOME:-$HOME/.config}/handoff-system/config"
+HANDOFF_AUTO="${HANDOFF_AUTO:-on}"
+HANDOFF_AUTO_MINUTES="${HANDOFF_AUTO_MINUTES:-45}"
+HANDOFF_FILE="${HANDOFF_FILE:-CONTEXT.md}"
+CTX="$ROOT/$HANDOFF_FILE"
+
+state_dir() {
+  local key
+  key="$(printf '%s' "$ROOT" | cksum | cut -d' ' -f1)"
+  local d="${XDG_STATE_HOME:-$HOME/.local/state}/handoff-system/$key"
+  mkdir -p "$d" 2>/dev/null
+  printf '%s\n' "$d"
+}
+STATE="$(state_dir)"
+
+# ---------------------------------------------------------------- utilitaires
+
+now() { date +%s; }
+
+mtime() { stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null || echo 0; }
+
+is_git() { git rev-parse --is-inside-work-tree >/dev/null 2>&1; }
+
+state_get() { cat "$STATE/$1" 2>/dev/null; }
+state_set() { printf '%s\n' "$2" > "$STATE/$1"; }
+
+# Empreinte de l'état du dépôt : change dès qu'on commite ou qu'on modifie un fichier suivi.
+fingerprint() {
+  { git rev-parse HEAD 2>/dev/null; git status --porcelain 2>/dev/null; git diff HEAD 2>/dev/null; } | cksum | cut -d' ' -f1
+}
+
+# Valeur d'un champ de la ligne <!-- handoff-meta … -->
+meta() {
+  [ -f "$CTX" ] || return 0
+  sed -n '1,5p' "$CTX" | grep -o "handoff-meta.*" | grep -o "$1=[^ ]*" | head -1 | cut -d= -f2-
+}
+
+# Échappement JSON d'une chaîne lue sur l'entrée standard.
+json_escape() {
+  awk 'BEGIN { ORS = "" }
+    {
+      gsub(/\\/, "\\\\"); gsub(/"/, "\\\""); gsub(/\t/, "\\t"); gsub(/\r/, "")
+      if (NR > 1) print "\\n"
+      print
+    }'
+}
+
+# Résumé de la dérive entre CONTEXT.md et l'état actuel du dépôt.
+drift_report() {
+  is_git || return 0
+  local mb mc cb n
+  mb="$(meta branch)"; mc="$(meta commit)"
+  cb="$(git rev-parse --abbrev-ref HEAD 2>/dev/null)"
+  if [ -n "$mb" ] && [ "$mb" != "-" ] && [ "$mb" != "$cb" ]; then
+    echo "- La branche a changé depuis la passation : $mb → $cb."
+  fi
+  if [ -n "$mc" ] && [ "$mc" != "-" ] && git cat-file -e "$mc^{commit}" 2>/dev/null; then
+    n="$(git rev-list --count "$mc..HEAD" 2>/dev/null || echo 0)"
+    if [ "$n" -gt 0 ]; then
+      echo "- $n commit(s) depuis la passation, CONTEXT.md est peut-être en retard :"
+      git log --oneline -10 "$mc..HEAD" | sed 's/^/    /'
+    fi
+  elif [ -n "$mc" ] && [ "$mc" != "-" ]; then
+    echo "- Le commit de la passation ($mc) est introuvable (rebase ou autre clone ?)."
+  fi
+  n="$(git status --porcelain 2>/dev/null | wc -l | tr -d ' ')"
+  if [ "$n" -gt 0 ]; then
+    echo "- $n fichier(s) modifié(s) ou nouveau(x) non commité(s) actuellement."
+  fi
+}
+
+ctx_age() {
+  local m; m="$(mtime "$CTX")"
+  [ "$m" -gt 0 ] || { echo "?"; return; }
+  local s=$(( $(now) - m ))
+  if   [ $s -lt 3600 ];  then echo "$(( s / 60 )) min"
+  elif [ $s -lt 86400 ]; then echo "$(( s / 3600 )) h"
+  else echo "$(( s / 86400 )) j"; fi
+}
+
+clip_copy() {
+  local f="$1"
+  if command -v powershell.exe >/dev/null 2>&1; then
+    local wp="$f"; command -v cygpath >/dev/null 2>&1 && wp="$(cygpath -w "$f")"
+    command -v wslpath >/dev/null 2>&1 && wp="$(wslpath -w "$f")"
+    powershell.exe -NoProfile -Command "Set-Clipboard -Value ([IO.File]::ReadAllText('$wp',[Text.Encoding]::UTF8))" >/dev/null 2>&1 && return 0
+  fi
+  if command -v pbcopy  >/dev/null 2>&1; then pbcopy < "$f" && return 0; fi
+  if [ -n "${WAYLAND_DISPLAY:-}" ] && command -v wl-copy >/dev/null 2>&1; then wl-copy < "$f" && return 0; fi
+  if command -v xclip   >/dev/null 2>&1; then xclip -selection clipboard < "$f" 2>/dev/null && return 0; fi
+  if command -v xsel    >/dev/null 2>&1; then xsel --clipboard --input < "$f" 2>/dev/null && return 0; fi
+  return 1
+}
+
+clip_paste() {
+  if command -v powershell.exe >/dev/null 2>&1; then
+    powershell.exe -NoProfile -Command "[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-Clipboard -Raw" 2>/dev/null | tr -d '\r' && return 0
+  fi
+  if command -v pbpaste >/dev/null 2>&1; then pbpaste && return 0; fi
+  if [ -n "${WAYLAND_DISPLAY:-}" ] && command -v wl-paste >/dev/null 2>&1; then wl-paste && return 0; fi
+  if command -v xclip   >/dev/null 2>&1; then xclip -selection clipboard -o 2>/dev/null && return 0; fi
+  if command -v xsel    >/dev/null 2>&1; then xsel --clipboard --output 2>/dev/null && return 0; fi
+  return 1
+}
+
+# ---------------------------------------------------------------- hooks
+
+# Texte injecté au démarrage d'une session.
+session_context() {
+  if [ ! -f "$CTX" ]; then
+    echo "[Handoff System] Pas encore de $HANDOFF_FILE dans ce projet. Si l'utilisateur veut passer la main à un autre assistant ou sauvegarder le contexte, utilise la skill handoff."
+    return
+  fi
+  local by date drift
+  by="$(meta by)"; date="$(meta date)"
+  drift="$(drift_report)"
+  echo "[Handoff System] Fichier de passation du projet : $HANDOFF_FILE (écrit il y a $(ctx_age)${by:+ par $by}${date:+, le $date})."
+  echo "Il est chargé ci-dessous : ne le relis pas. Au premier message de l'utilisateur, résume la situation en une phrase et propose de reprendre à la « Prochaine action immédiate », sauf s'il demande autre chose. Ne redemande pas ce qui y est décidé. Pour le mettre à jour, utilise la skill handoff."
+  if [ -n "$drift" ]; then
+    echo
+    echo "Dérive constatée depuis la passation (à signaler en une ligne) :"
+    echo "$drift"
+  fi
+  echo
+  echo "----- début de $HANDOFF_FILE -----"
+  cat "$CTX"
+  echo
+  echo "----- fin de $HANDOFF_FILE -----"
+}
+
+hook_session_start() {
+  local tool="$1" input="" src
+  [ -t 0 ] || input="$(cat)"
+  src="$(printf '%s' "$input" | grep -o '"source"[[:space:]]*:[[:space:]]*"[a-z_]*"' | head -1 | sed 's/.*"\([a-z_]*\)"$/\1/')"
+  # Un nouveau départ (pas une reprise après compaction) remet le compteur à zéro.
+  if [ "$src" != "compact" ] || [ -z "$(state_get session_start)" ]; then
+    state_set session_start "$(now)"
+    is_git && state_set baseline_fp "$(fingerprint)"
+  fi
+  local text; text="$(session_context)"
+  if [ "$tool" = "gemini" ]; then
+    printf '{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"%s"}}\n' \
+      "$(printf '%s' "$text" | json_escape)"
+  else
+    printf '%s\n' "$text"
+  fi
+}
+
+# Demande une mise à jour automatique de CONTEXT.md quand du travail a été fait
+# et que la passation date. Code de sortie 2 + raison sur stderr : compris par
+# Claude Code et Codex comme « continue avec cette consigne ».
+hook_stop() {
+  local input=""
+  [ -t 0 ] || input="$(cat)"
+  case "$HANDOFF_AUTO" in on|1|true|yes|oui) ;; *) return 0 ;; esac
+  printf '%s' "$input" | grep -q '"stop_hook_active"[[:space:]]*:[[:space:]]*true' && return 0
+  is_git || return 0
+
+  local t interval start fp base last
+  t="$(now)"; interval=$(( HANDOFF_AUTO_MINUTES * 60 ))
+  start="$(state_get session_start)"
+  if [ -z "$start" ]; then state_set session_start "$t"; state_set baseline_fp "$(fingerprint)"; return 0; fi
+  [ $(( t - start )) -ge "$interval" ] || return 0
+
+  fp="$(fingerprint)"
+  base="$(state_get baseline_fp)"
+  [ "$fp" != "$base" ] || return 0                       # rien n'a bougé
+
+  if [ -f "$CTX" ] && [ $(( t - $(mtime "$CTX") )) -lt "$interval" ]; then
+    state_set baseline_fp "$fp"; return 0                # passation récente
+  fi
+  last="$(state_get last_auto)"
+  if [ -n "$last" ] && [ $(( t - last )) -lt "$interval" ]; then return 0; fi
+
+  state_set last_auto "$t"
+  state_set baseline_fp "$fp"
+  echo "[Handoff System] Passation automatique : du travail a été fait depuis la dernière mise à jour de $HANDOFF_FILE. Mets-le à jour maintenant avec la skill handoff, sans poser de question, confirme en une ligne et ne fais rien d'autre." >&2
+  return 2
+}
+
+# ---------------------------------------------------------------- commandes
+
+cmd_status() {
+  echo "Projet      : $ROOT"
+  if [ ! -f "$CTX" ]; then
+    echo "Passation   : aucun $HANDOFF_FILE (utilise /handoff, \$handoff ou « handoff » dans ton assistant)"
+  else
+    echo "Passation   : $HANDOFF_FILE, écrit il y a $(ctx_age)$( b="$(meta by)"; [ -n "$b" ] && echo " par $b")"
+    local tldr; tldr="$(grep -m1 'TL;DR' "$CTX" | sed 's/^> *//; s/\*\*TL;DR\*\* *: *//')"
+    [ -n "$tldr" ] && echo "TL;DR       : $tldr"
+    local d; d="$(drift_report)"
+    [ -n "$d" ] && { echo "Dérive      :"; echo "$d"; }
+  fi
+  echo "Auto        : $HANDOFF_AUTO (toutes les $HANDOFF_AUTO_MINUTES min de travail au plus)"
+}
+
+lang_of() {
+  case "${1##*.}" in
+    ts|tsx) echo typescript ;; js|jsx|mjs|cjs) echo javascript ;; py) echo python ;;
+    sh|bash) echo bash ;; ps1) echo powershell ;; cs) echo csharp ;; rs) echo rust ;;
+    go) echo go ;; java) echo java ;; json) echo json ;; yml|yaml) echo yaml ;;
+    md) echo markdown ;; sql) echo sql ;; html) echo html ;; css) echo css ;;
+    xml) echo xml ;; toml) echo toml ;; c|h) echo c ;; cpp|hpp|cc) echo cpp ;;
+    *) echo "" ;;
+  esac
+}
+
+cmd_export() {
+  local to_stdout=0 files=()
+  for a in "$@"; do
+    case "$a" in --stdout) to_stdout=1 ;; *) files+=("$a") ;; esac
+  done
+  local out="$STATE/bundle.md"
+  {
+    echo "Tu reprends un travail commencé avec un autre assistant IA. Voici le fichier de passation du projet ($HANDOFF_FILE)$( [ ${#files[@]} -gt 0 ] && echo " et les fichiers utiles")."
+    echo
+    echo "Consignes :"
+    echo "1. Commence par la « Prochaine action immédiate ». Ne redemande pas ce qui est déjà décidé."
+    echo "2. Si un fichier te manque, demande-le."
+    echo "3. Quand je dirai « handoff », renvoie le $HANDOFF_FILE complet mis à jour, même structure, ligne handoff-meta incluse (by=ton nom), dans un seul bloc délimité par ~~~~markdown et ~~~~, sans rien d'autre dans ce bloc."
+    echo
+    echo "===== $HANDOFF_FILE ====="
+    if [ -f "$CTX" ]; then cat "$CTX"; else echo "(pas encore de $HANDOFF_FILE : demande-moi de décrire la situation)"; fi
+    echo
+    if is_git; then
+      echo "===== État git au moment de l'export ====="
+      echo "Branche : $(git rev-parse --abbrev-ref HEAD) @ $(git rev-parse --short HEAD)"
+      git status -sb 2>/dev/null | sed -n '2,40p'
+      local d; d="$(drift_report)"; [ -n "$d" ] && echo "$d"
+      echo
+    fi
+    if [ ${#files[@]} -gt 0 ]; then
+      echo "===== Fichiers joints ====="
+      for f in "${files[@]}"; do
+        if [ -f "$f" ]; then
+          echo
+          echo "--- $f ---"
+          echo "\`\`\`\`$(lang_of "$f")"
+          cat "$f"
+          echo
+          echo "\`\`\`\`"
+        else
+          echo "(fichier introuvable : $f)" >&2
+        fi
+      done
+    fi
+  } > "$out"
+
+  if [ $to_stdout -eq 1 ]; then cat "$out"; return 0; fi
+  local size; size="$(wc -c < "$out" | tr -d ' ')"
+  if clip_copy "$out"; then
+    echo "Copié dans le presse-papiers ($size octets). Colle-le comme premier message dans l'assistant web."
+  else
+    echo "Pas d'outil de presse-papiers trouvé. Texte prêt dans : $out"
+  fi
+  echo "Au retour : demande « handoff » à l'assistant, copie sa réponse, puis lance « handoff import »."
+}
+
+# Extrait le CONTEXT.md d'une réponse d'assistant (bloc ~~~~ / ``` ou texte brut).
+extract_context() {
+  awk '
+    function is_open(l) { return l ~ /^(~~~+|```+)[[:space:]]*(markdown|md)?[[:space:]]*$/ }
+    {
+      lines[NR] = $0
+    }
+    END {
+      # 1) premier bloc délimité qui contient CONTEXT HANDOFF
+      for (i = 1; i <= NR; i++) {
+        if (is_open(lines[i])) {
+          fence = lines[i]; sub(/[[:space:]]*(markdown|md)?[[:space:]]*$/, "", fence)
+          body = ""; found = 0
+          for (j = i + 1; j <= NR; j++) {
+            if (lines[j] == fence) break
+            body = body lines[j] "\n"
+            if (lines[j] ~ /CONTEXT HANDOFF/) found = 1
+          }
+          if (found) { printf "%s", body; exit }
+          i = j
+        }
+      }
+      # 2) sinon, texte brut à partir de la ligne meta ou du titre
+      start = 0
+      for (i = 1; i <= NR; i++) if (lines[i] ~ /handoff-meta|^# CONTEXT HANDOFF/) { start = i; break }
+      if (start) for (i = start; i <= NR; i++) print lines[i]
+    }'
+}
+
+cmd_import() {
+  local src="${1:-}" raw
+  if [ -n "$src" ]; then
+    raw="$(cat "$src")" || return 1
+  elif [ ! -t 0 ]; then
+    raw="$(cat)"
+  else
+    raw="$(clip_paste)" || { echo "Presse-papiers illisible : passe un fichier (handoff import reponse.md) ou utilise un pipe." >&2; return 1; }
+  fi
+  local body; body="$(printf '%s\n' "$raw" | extract_context)"
+  if ! printf '%s' "$body" | grep -q "CONTEXT HANDOFF"; then
+    echo "Aucun CONTEXT.md reconnu dans le texte (titre « # CONTEXT HANDOFF » attendu). Rien n'a été modifié." >&2
+    return 1
+  fi
+  if [ -f "$CTX" ]; then
+    local bak="$STATE/CONTEXT.$(date +%Y%m%d-%H%M%S).md"
+    cp "$CTX" "$bak"
+    echo "Ancienne version sauvegardée : $bak"
+  fi
+  if ! printf '%s' "$body" | head -3 | grep -q "handoff-meta"; then
+    local b="-" c="-"
+    is_git && { b="$(git rev-parse --abbrev-ref HEAD)"; c="$(git rev-parse --short HEAD)"; }
+    body="<!-- handoff-meta branch=$b commit=$c date=$(date +%Y-%m-%dT%H:%M) by=import -->
+$body"
+  fi
+  printf '%s\n' "$body" > "$CTX"
+  state_set baseline_fp "$( is_git && fingerprint )"
+  echo "$HANDOFF_FILE mis à jour. Il sera chargé au prochain démarrage de session (ou tape /init-context)."
+}
+
+usage() {
+  cat <<EOF
+Handoff System $HANDOFF_VERSION — passation de contexte entre assistants IA
+
+  handoff status                 état de $HANDOFF_FILE et dérive git
+  handoff export [fichiers…]     copie le contexte (+ fichiers) pour un assistant web
+          [--stdout]             … ou l'affiche au lieu de le copier
+  handoff import [fichier]       remplace $HANDOFF_FILE par celui renvoyé par l'assistant web
+                                 (lit le fichier, sinon l'entrée standard, sinon le presse-papiers)
+  handoff version
+
+Réglages (variables d'environnement, .handoff.conf du projet ou ~/.config/handoff-system/config) :
+  HANDOFF_AUTO=on|off            passation automatique en fin de tour (Claude Code, Codex)
+  HANDOFF_AUTO_MINUTES=45        délai minimal entre deux passations automatiques
+  HANDOFF_FILE=CONTEXT.md        nom du fichier de passation
+EOF
+}
+
+case "${1:-help}" in
+  status)  shift; cmd_status "$@" ;;
+  export)  shift; cmd_export "$@" ;;
+  import)  shift; cmd_import "$@" ;;
+  hook)
+    shift
+    ev="${1:-}"; shift || true
+    tool="claude"
+    while [ $# -gt 0 ]; do case "$1" in --tool) tool="${2:-claude}"; shift 2 ;; *) shift ;; esac; done
+    case "$ev" in
+      session-start) hook_session_start "$tool" ;;
+      stop)          hook_stop; exit $? ;;
+      *) echo "hook inconnu : $ev" >&2; exit 1 ;;
+    esac ;;
+  version|--version|-v) echo "$HANDOFF_VERSION" ;;
+  help|--help|-h) usage ;;
+  *) usage; exit 1 ;;
+esac

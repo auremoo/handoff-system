@@ -1,0 +1,5 @@
+# Handoff System — Auteur : Aurélien Moote - Moo - 2026 — Licence MIT
+description = "Charge CONTEXT.md pour reprendre une session précédente"
+prompt = """
+Active la skill `init-context` et suis exactement ses instructions (si elle n'est pas disponible, lis `.agents/skills/init-context/SKILL.md`, sinon `~/.agents/skills/init-context/SKILL.md`).
+"""

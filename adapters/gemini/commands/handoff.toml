@@ -1,0 +1,7 @@
+# Handoff System — Auteur : Aurélien Moote - Moo - 2026 — Licence MIT
+description = "Écrit CONTEXT.md pour passer la main à un autre assistant sans perdre le contexte"
+prompt = """
+Active la skill `handoff` et suis exactement ses instructions (si elle n'est pas disponible, lis `.agents/skills/handoff/SKILL.md`, sinon `~/.agents/skills/handoff/SKILL.md`).
+
+Précisions de l'utilisateur, prioritaires (peut être vide) : {{args}}
+"""
